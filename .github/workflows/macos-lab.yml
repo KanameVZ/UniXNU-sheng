@@ -50,6 +50,10 @@ jobs:
         with:
           path: device
           submodules: recursive
+      - name: Map root storage to the dedicated macos partition
+        run: |
+          sed -i '' 's/static const char wanted\[\] = "userdata";/static const char wanted[] = "macos";/' device/drivers/ShengUfs/RootLayout.h
+          grep -F 'static const char wanted[] = "macos";' device/drivers/ShengUfs/RootLayout.h
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
