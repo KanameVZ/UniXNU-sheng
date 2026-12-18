@@ -43,7 +43,6 @@ jobs:
     uses: ./.github/workflows/export-kernel-cache.yml
     with:
       cache_key: ${{ inputs.kernel_cache_key }}
-      config_dir: sheng_macos
 
   images:
     if: ${{ !inputs.export_build_inputs }}
