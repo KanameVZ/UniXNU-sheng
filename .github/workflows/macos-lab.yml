@@ -45,15 +45,30 @@ jobs:
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
     steps:
-      - name: Check out device sources
+      - name: Check out upstream device sources
         uses: actions/checkout@v4
         with:
+          repository: UniXNU/UniXNU-sheng
+          ref: a1ce3983c83b9286c6cb4bcf81b217c1b501bdb5
           path: device
           submodules: recursive
       - name: Map root storage to the dedicated macos partition
         run: |
           sed -i '' 's/static const char wanted\[\] = "userdata";/static const char wanted[] = "macos";/' device/drivers/ShengUfs/RootLayout.h
           grep -F 'static const char wanted[] = "macos";' device/drivers/ShengUfs/RootLayout.h
+      - name: Map board geometry to the dedicated macos partition
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('device/board.toml')
+          s = p.read_text()
+          replacements = {'"first_lba" = 3094592': '"first_lba" = 146859008', '"last_lba" = 64007162': '"last_lba" = 221045759', '"data_gib" = 210': '"data_gib" = 260'}
+          for old, new in replacements.items():
+              assert s.count(old) == 1, f'unexpected board.toml count for {old}: {s.count(old)}'
+              s = s.replace(old, new)
+          p.write_text(s)
+          print('Patched board.toml for the dedicated macos partition')
+          PY
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
