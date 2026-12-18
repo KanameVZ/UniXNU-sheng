@@ -146,6 +146,14 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+      - name: Pre-fetch the pinned FreeBSD source
+        run: |
+          mkdir -p device/drivers/Ath12kWifi/deps
+          rm -rf device/drivers/Ath12kWifi/deps/freebsd
+          git clone --depth 1 --branch releng/15.1 --filter=blob:none --sparse https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
+          git -C device/drivers/Ath12kWifi/deps/freebsd fetch --depth 1 origin 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+          git -C device/drivers/Ath12kWifi/deps/freebsd checkout --detach 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+          test "$(git -C device/drivers/Ath12kWifi/deps/freebsd rev-parse HEAD)" = 95719d8a895bf8170851e9844d9b4092b1d2b6fe
       - name: Prepare installation
         working-directory: UniXNU
         run: |
