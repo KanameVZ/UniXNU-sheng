@@ -18,7 +18,7 @@ on:
       kernel_cache_key:
         description: Kernel cache to export
         type: string
-        default: sheng-macos27-kernel-v1-d509f7e4757a27f5-43684813634
+        default: sheng-macos27-kernel-a8809-v1-d509f7e4757a27f5-43684813634
 
 permissions:
   contents: read
@@ -90,8 +90,8 @@ jobs:
         id: build-cache
         uses: actions/cache/restore@v4
         with:
-          key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-build-v1-${{ runner.os }}-
+          key: sheng-macos27-build-a8809-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-build-a8809-v1-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
@@ -146,7 +146,7 @@ jobs:
           import hashlib, os, subprocess
           from pathlib import Path
           version = subprocess.check_output(['xcodebuild', '-version']) + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
-          key = 'sheng-macos27-kernel-v1-' + hashlib.sha256(version).hexdigest()[:16]
+          key = 'sheng-macos27-kernel-a8809-v1-' + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
               output.write('key=' + key + '\n')
           PYTHON
@@ -242,7 +242,7 @@ jobs:
         if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
+          key: sheng-macos27-build-a8809-v1-${{ runner.os }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
