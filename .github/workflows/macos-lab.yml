@@ -41,14 +41,6 @@ jobs:
           key: sheng-macos27-nativemetal-v2-16k-macOS-restore-${{ github.run_id }}
           restore-keys: |
             sheng-macos27-nativemetal-v2-16k-macOS-
-      - name: Import verified sheng UEFI binaries into the firmware checkout
-        env:
-          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
-        run: |
-          ls -ld device/.cache/firmware/sheng device/.cache/firmware/sheng/porting-inputs 2>&1 || true
-          ls -ld device/.cache/firmware/sheng/uefi-binaries 2>&1 || true
-          python3 device/scripts/import-sheng-uefi.py
-          ls -ld uefi-sheng/Binaries/sheng
       - name: Instrument DarwinBoot post-EBS diagnostic markers
         run: |
           python3 - <<'PY'
@@ -60,15 +52,30 @@ jobs:
       - name: Install firmware build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm nasm uuid-dev gcc-aarch64-linux-gnu python3 python3-pip build-essential gettext
+          sudo apt-get install -y clang lld llvm nasm uuid-dev gcc-aarch64-linux-gnu python3 python3-pip build-essential gettext uefitool-cli
           python3 -m pip install --break-system-packages -r uefi-sheng/pip-requirements.txt
-      - name: Build sheng UEFI diagnostic firmware
+      - name: Assemble tree and supply Linux UEFIExtract for the firmware preflight
         working-directory: UniXNU
         env:
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
-          ./unixnu build firmware --uefi ../uefi-sheng --skip-preflight --target DEBUG -j 4
+          ./unixnu tree --os macos-27
+          TREE=$(find "$PWD/out" -type d -name tree | head -n 1)
+          test -n "$TREE"
+          UE=$(command -v UEFIExtract || command -v uefiextract)
+          test -n "$UE"
+          mkdir -p "$TREE/build/tools/uefiextract"
+          cp "$UE" "$TREE/build/tools/uefiextract/uefiextract"
+          chmod +x "$TREE/build/tools/uefiextract/uefiextract"
+          echo "TREE=$TREE"
+          echo "UEFIExtract=$UE"
+      - name: Build sheng UEFI diagnostic firmware
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+        run: |
+          ./unixnu build firmware --uefi ../uefi-sheng --target DEBUG -j 4
       - name: Upload firmware and logs
         if: always()
         uses: actions/upload-artifact@v4
