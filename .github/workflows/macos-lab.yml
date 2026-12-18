@@ -79,7 +79,7 @@ jobs:
         env:
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
-          ./unixnu build firmware --uefi ../uefi-sheng --target DEBUG -j 4
+          ./unixnu build firmware --uefi ../uefi-sheng --os macos-27 --target DEBUG -j 4
       - name: Upload firmware and logs
         if: always()
         uses: actions/upload-artifact@v4
