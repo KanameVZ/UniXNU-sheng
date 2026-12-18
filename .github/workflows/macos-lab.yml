@@ -63,8 +63,12 @@ jobs:
           ./unixnu tree --os macos-27
           TREE=$(find "$PWD/out" -type d -name tree | head -n 1)
           test -n "$TREE"
-          UE=$(command -v UEFIExtract || command -v uefiextract)
-          test -n "$UE"
+          UE=/usr/bin/uefiextract
+          test -x "$UE"
+          ls -l "$UE"
+          head -c 16 "$UE" | od -An -tx1
+          file "$UE" || true
+          "$UE" --help 2>&1 | head -n 3 || true
           mkdir -p "$TREE/build/tools/uefiextract"
           cp "$UE" "$TREE/build/tools/uefiextract/uefiextract"
           chmod +x "$TREE/build/tools/uefiextract/uefiextract"
