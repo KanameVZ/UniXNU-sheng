@@ -52,7 +52,7 @@ jobs:
       - name: Install firmware build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm nasm uuid-dev gcc-aarch64-linux-gnu python3 python3-pip build-essential gettext uefitool-cli
+          sudo apt-get install -y clang lld llvm nasm uuid-dev gcc-aarch64-linux-gnu python3 python3-pip build-essential gettext uefitool-cli device-tree-compiler cmake mtools ninja-build bison pkgconf unifdef zstd libssl-dev
           python3 -m pip install --break-system-packages -r uefi-sheng/pip-requirements.txt
       - name: Assemble tree and supply Linux UEFIExtract for the firmware preflight
         working-directory: UniXNU
