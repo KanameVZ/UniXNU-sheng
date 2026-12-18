@@ -1,567 +1,62 @@
-name: sheng macOS lab
+name: sheng UEFI diagnostic firmware (Ubuntu)
 
 on:
   workflow_dispatch:
-    inputs:
-      core_ref:
-        description: UniXNU core branch or commit (empty matches this branch if present, else main)
-        type: string
-        default: 5bb44887521c316c5a902a720c4595838be56db2
-      page_size:
-        description: CPU page size (16k default 16K/4K hybrid; 4k optional)
-        type: choice
-        options: ["16k", "4k"]
-        default: "16k"
-      ram:
-        description: UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)
-        type: choice
-        options: ["all", "8gb", "12gb", "16gb"]
-        default: "16gb"
-      root_storage:
-        description: Build the userdata root image
-        type: boolean
-        default: true
-      export_build_inputs:
-        description: Export cached XNU objects and the SDK for a local build
-        type: boolean
-        default: false
-      kernel_cache_key:
-        description: Kernel cache to export
-        type: string
-        default: ""
 
 permissions:
   contents: read
 
-concurrency:
-  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}-${{ inputs.page_size }}
-  cancel-in-progress: false
-
 jobs:
-  local-inputs:
-    if: inputs.export_build_inputs
-    uses: ./.github/workflows/export-kernel-cache.yml
-    with:
-      cache_key: ${{ inputs.kernel_cache_key }}
-
-  images:
-    if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
-    timeout-minutes: 360
-    env:
-      UNIXNU_IPSW_JOBS: 16
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      GITHUB_TOKEN: ${{ github.token }}
-      UNIXNU_ALLOW_MISSING_FIRMWARE: '1'
-      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
-      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
-      - name: Resolve refs and build target
-        id: refs
-        env:
-          INPUT_CORE_REF: ${{ inputs.core_ref }}
-          BRANCH_NAME: ${{ github.ref_name }}
-          PAGE_SIZE: ${{ inputs.page_size }}
-        run: |
-          resolve_ref() {
-            local repo="$1"
-            local override="$2"
-            if [ -n "$override" ]; then
-              echo "$override"
-              return
-            fi
-            if [ -n "$BRANCH_NAME" ] && git ls-remote --exit-code --heads "https://github.com/$repo.git" "$BRANCH_NAME" >/dev/null 2>&1; then
-              echo "$BRANCH_NAME"
-            else
-              echo "main"
-            fi
-          }
-          CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
-          CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
-          DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
-          {
-            echo "core_ref=$CORE_REF"
-            echo "nativemetal_ref=$NATIVEMETAL_REF"
-            echo "cfg_dir=$CFG_DIR"
-            echo "defconfig=$DEFCONFIG"
-            echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/$CFG_DIR"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Check out latest upstream device sources (16 GiB RAM map)
+      - name: Check out device (DarwinBoot submodule)
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU-sheng
-          ref: 6631a6b9ad063570ea3c3b8713d7563d2e016755
+          repository: KanameVZ/UniXNU-sheng
+          ref: main
           path: device
           submodules: recursive
-      - name: Map root storage to the dedicated macos partition
-        run: |
-          sed -i '' 's/static const char wanted\[\] = "userdata";/static const char wanted[] = "macos";/' device/drivers/ShengUfs/RootLayout.h
-          grep -F 'static const char wanted[] = "macos";' device/drivers/ShengUfs/RootLayout.h
-      - name: Map board geometry to the dedicated macos partition
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('device/board.toml')
-          s = p.read_text()
-          replacements = {'"first_lba" = 3094592': '"first_lba" = 146859008', '"last_lba" = 64007162': '"last_lba" = 221045759', '"data_gib" = 210': '"data_gib" = 260'}
-          for old, new in replacements.items():
-              assert s.count(old) == 1, f'unexpected board.toml count for {old}: {s.count(old)}'
-              s = s.replace(old, new)
-          p.write_text(s)
-          print('Patched board.toml for the dedicated macos partition')
-          PY
-      - name: Check out core sources
+      - name: Check out UniXNU core 5bb4488
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: ${{ steps.refs.outputs.core_ref }}
+          ref: 5bb44887521c316c5a902a720c4595838be56db2
           path: UniXNU
           submodules: recursive
-      - name: Check out NativeMetal sources
-        uses: actions/checkout@v4
-        with:
-          repository: UniXNU/NativeMetal
-          ref: ${{ steps.refs.outputs.nativemetal_ref }}
-          path: NativeMetal
-      - name: Check out firmware sources
+      - name: Check out uefi-sheng 5ab39e0
         uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
           ref: 5ab39e04dc2a06476681588376efde1631f2bb33
           path: uefi-sheng
           submodules: false
-      - name: Install sheng QUPv3 debug UART logging in the UEFI firmware
-        run: |
-          python3 - <<'PY'
-          import base64
-          from pathlib import Path
-          payload = """
-          I2luY2x1ZGUgPExpYnJhcnkvQmFzZU1lbW9yeUxpYi5oPgojaW5jbHVkZSA8TGlicmFyeS9DYWNoZU1haW50ZW5hbmNlTGliLmg+
-          CiNpbmNsdWRlIDxMaWJyYXJ5L01lbW9yeU1hcEhlbHBlckxpYi5oPgojaW5jbHVkZSA8TGlicmFyeS9TZXJpYWxQb3J0TGliLmg+
-          CiNpbmNsdWRlIDxMaWJyYXJ5L1RpbWVyTGliLmg+CgojaW5jbHVkZSA8TGlicmFyeS9GcmFtZUJ1ZmZlckhhbmRvZmYuaD4KCiNp
-          bmNsdWRlICJGcmFtZUJ1ZmZlci5oIgojaW5jbHVkZSAiRm9udC5oIgoKLy8KLy8gc2hlbmcgUVVQdjMgd3JhcHBlciAxIFNFNyBk
-          ZWJ1ZyBVQVJULCAweEE5QzAwMCAvIEdQSU8yNiBUWCwKLy8gMTE1MjAwIDhOMS4gIFJlZ2lzdGVyIHNlcXVlbmNlIGFkYXB0ZWQg
-          ZnJvbSBVLUJvb3QncwovLyBDT05GSUdfREVCVUdfVUFSVF9NU01fR0VOSSBpbXBsZW1lbnRhdGlvbi4gIEtlZXAgdGhlIGV4aXN0
-          aW5nIGZyYW1lYnVmZmVyCi8vIFNlcmlhbFBvcnRMaWIgcGF0aDsgdGhpcyBhZGRzIGEgc2Vjb25kIHNpbmsgZm9yIHRoZSBzYW1l
-          IERFQlVHIG91dHB1dC4KLy8KI2RlZmluZSBTSEVOR19ERUJVR19VQVJUX0JBU0UgICAgICAgICAgICAgMHgwQTlDMDAwVQojZGVm
-          aW5lIFNIRU5HX1VBUlRfUkVHKE9mZnNldCkgICAgICAgICAgICAoKih2b2xhdGlsZSBVSU5UMzIgKikoKFVJTlROKVNIRU5HX0RF
-          QlVHX1VBUlRfQkFTRSArIChPZmZzZXQpKSkKI2RlZmluZSBTSEVOR19HRU5JX0ZPUkNFX0RFRkFVTFRfUkVHICAgICAgMHgyMFUK
-          I2RlZmluZSBTSEVOR19TRV9HRU5JX1NUQVRVUyAgICAgICAgICAgICAgMHg0MFUKI2RlZmluZSBTSEVOR19HRU5JX1NFUl9NX0NM
-          S19DRkcgICAgICAgICAgMHg0OFUKI2RlZmluZSBTSEVOR19HRU5JX1NFUl9TX0NMS19DRkcgICAgICAgICAgMHg0Q1UKI2RlZmlu
-          ZSBTSEVOR19TRV9HRU5JX01fQ01EMCAgICAgICAgICAgICAgMHg2MDBVCiNkZWZpbmUgU0hFTkdfU0VfR0VOSV9NX0NNRF9DVFJM
-          X1JFRyAgICAgIDB4NjA0VQojZGVmaW5lIFNIRU5HX1NFX0dFTklfTV9JUlFfU1RBVFVTICAgICAgICAweDYxMFUKI2RlZmluZSBT
-          SEVOR19TRV9HRU5JX01fSVJRX0VOICAgICAgICAgICAgMHg2MTRVCiNkZWZpbmUgU0hFTkdfU0VfR0VOSV9NX0lSUV9DTEVBUiAg
-          ICAgICAgIDB4NjE4VQojZGVmaW5lIFNIRU5HX1NFX0dFTklfU19DTURfQ1RSTF9SRUcgICAgICAweDYzNFUKI2RlZmluZSBTSEVO
-          R19TRV9HRU5JX1NfSVJRX0NMRUFSICAgICAgICAgMHg2NDhVCiNkZWZpbmUgU0hFTkdfU0VfR0VOSV9UWF9GSUZPbiAgICAgICAg
-          ICAgIDB4NzAwVQojZGVmaW5lIFNIRU5HX1NFX0dFTklfVFhfRklGT19TVEFUVVMgICAgICAweDgwMFUKI2RlZmluZSBTSEVOR19T
-          RV9HRU5JX1RYX1dBVEVSTUFSS19SRUcgICAgMHg4MENVCiNkZWZpbmUgU0hFTkdfU0VfR0VOSV9UWF9QQUNLSU5HX0NGRzAgICAg
-          IDB4MjYwVQojZGVmaW5lIFNIRU5HX1NFX0dFTklfVFhfUEFDS0lOR19DRkcxICAgICAweDI2NFUKI2RlZmluZSBTSEVOR19TRV9H
-          RU5JX1JYX1BBQ0tJTkdfQ0ZHMCAgICAgMHgyODRVCiNkZWZpbmUgU0hFTkdfU0VfR0VOSV9SWF9QQUNLSU5HX0NGRzEgICAgIDB4
-          Mjg4VQojZGVmaW5lIFNIRU5HX1NFX1VBUlRfVFhfVFJBTlNfTEVOICAgICAgICAweDI3MFUKI2RlZmluZSBTSEVOR19TRV9VQVJU
-          X1RYX1NUT1BfQklUX0xFTiAgICAgMHgyNkNVCiNkZWZpbmUgU0hFTkdfU0VfVUFSVF9UWF9XT1JEX0xFTiAgICAgICAgIDB4MjY4
-          VQojZGVmaW5lIFNIRU5HX1NFX1VBUlRfUlhfV09SRF9MRU4gICAgICAgICAweDI4Q1UKI2RlZmluZSBTSEVOR19TRV9VQVJUX1RY
-          X1RSQU5TX0NGRyAgICAgICAgMHgyNUNVCiNkZWZpbmUgU0hFTkdfU0VfVUFSVF9UWF9QQVJJVFlfQ0ZHICAgICAgIDB4MkE0VQoj
-          ZGVmaW5lIFNIRU5HX1NFX1VBUlRfUlhfVFJBTlNfQ0ZHICAgICAgICAweDI4MFUKI2RlZmluZSBTSEVOR19TRV9VQVJUX1JYX1BB
-          UklUWV9DRkcgICAgICAgMHgyQThVCgojZGVmaW5lIFNIRU5HX01fQ01EX0RPTkVfRU4gICAgICAgICAgICAgICAweDAwMDAwMDAx
-          VQojZGVmaW5lIFNIRU5HX01fQ01EX0FCT1JUX0VOICAgICAgICAgICAgICAweDAwMDAwMDIwVQojZGVmaW5lIFNIRU5HX01fVFhf
-          RklGT19XQVRFUk1BUktfRU4gICAgICAweDQwMDAwMDAwVQojZGVmaW5lIFNIRU5HX01fR0VOSV9DTURfQUJPUlQgICAgICAgICAg
-          ICAweDAwMDAwMDAyVQojZGVmaW5lIFNIRU5HX01fR0VOSV9DTURfQUNUSVZFICAgICAgICAgICAweDAwMDAwMDAxVQojZGVmaW5l
-          IFNIRU5HX1NfR0VOSV9DTURfQUJPUlQgICAgICAgICAgICAweDAwMDAwMDAyVQojZGVmaW5lIFNIRU5HX1NfQ01EX0RPTkVfRU4g
-          ICAgICAgICAgICAgICAweDAwMDAwMDAxVQojZGVmaW5lIFNIRU5HX1NfQ01EX0FCT1JUX0VOICAgICAgICAgICAgICAweDAwMDAw
-          MDIwVQojZGVmaW5lIFNIRU5HX1NFUl9DTEtfRU4gICAgICAgICAgICAgICAgICAweDAwMDAwMDAxVQojZGVmaW5lIFNIRU5HX1VB
-          UlRfQ1RTX01BU0sgICAgICAgICAgICAgICAweDAwMDAwMDAyVQojZGVmaW5lIFNIRU5HX1VBUlRfUEFDS0lOR19DRkcwICAgICAg
-          ICAgICAweDAwMDAwMDBGVQojZGVmaW5lIFNIRU5HX0RFRl9UWF9XTSAgICAgICAgICAgICAgICAgICAyVQojZGVmaW5lIFNIRU5H
-          X1VBUlRfU1RBUlRfVFggICAgICAgICAgICAgICAweDA4MDAwMDAwVQojZGVmaW5lIFNIRU5HX1VBUlRfQ0xLX0RJViAgICAgICAg
-          ICAgICAgICA0VQoKU1RBVElDIEJPT0xFQU4gIG1TaGVuZ0RlYnVnVWFydEluaXRpYWxpemVkID0gRkFMU0U7CgpTVEFUSUMKQk9P
-          TEVBTgpTaGVuZ0RlYnVnVWFydFBvbGxCaXQgKAogIElOIFVJTlQzMiAgT2Zmc2V0LAogIElOIFVJTlQzMiAgTWFzaywKICBJTiBC
-          T09MRUFOIFNldAogICkKewogIGZvciAoVUlOVE4gU3BpbiA9IDA7IFNwaW4gPCAyMDAwMDA7IFNwaW4rKykgewogICAgaWYgKCgo
-          U0hFTkdfVUFSVF9SRUcgKE9mZnNldCkgJiBNYXNrKSAhPSAwKSA9PSBTZXQpIHsKICAgICAgcmV0dXJuIFRSVUU7CiAgICB9CiAg
-          fQogIHJldHVybiBGQUxTRTsKfQoKU1RBVElDClZPSUQKU2hlbmdEZWJ1Z1VhcnRJbml0ICgKICBWT0lECiAgKQp7CiAgVUlOVDMy
-          ICBTdGF0dXM7CiAgVUlOVDMyICBWYWx1ZTsKCiAgaWYgKG1TaGVuZ0RlYnVnVWFydEluaXRpYWxpemVkKSB7CiAgICByZXR1cm47
-          CiAgfQogIG1TaGVuZ0RlYnVnVWFydEluaXRpYWxpemVkID0gVFJVRTsKCiAgLy8gRW5kIGEgcGFydGlhbGx5IGNvbXBsZXRlZCBt
-          YWluLXNlcXVlbmNlciB0cmFuc2ZlciwgaWYgYW55LgogIGlmICghU2hlbmdEZWJ1Z1VhcnRQb2xsQml0IChTSEVOR19TRV9HRU5J
-          X01fSVJRX1NUQVRVUywgU0hFTkdfTV9DTURfRE9ORV9FTiwgVFJVRSkpIHsKICAgIFNIRU5HX1VBUlRfUkVHIChTSEVOR19TRV9H
-          RU5JX01fQ01EX0NUUkxfUkVHKSA9IFNIRU5HX01fR0VOSV9DTURfQUJPUlQ7CiAgICBTaGVuZ0RlYnVnVWFydFBvbGxCaXQgKFNI
-          RU5HX1NFX0dFTklfTV9JUlFfU1RBVFVTLCBTSEVOR19NX0NNRF9BQk9SVF9FTiwgVFJVRSk7CiAgICBTSEVOR19VQVJUX1JFRyAo
-          U0hFTkdfU0VfR0VOSV9NX0lSUV9DTEVBUikgPSBTSEVOR19NX0NNRF9ET05FX0VOIHwgU0hFTkdfTV9DTURfQUJPUlRfRU47CiAg
-          fSBlbHNlIHsKICAgIFNIRU5HX1VBUlRfUkVHIChTSEVOR19TRV9HRU5JX01fSVJRX0NMRUFSKSA9IFNIRU5HX01fQ01EX0RPTkVf
-          RU47CiAgfQoKICAvLyBBYm9ydCBhbnkgUlggc2VxdWVuY2UuICBPbmx5IFRYIGlzIG5lZWRlZCBmb3IgdGhlIGRlYnVnIGNvbnNv
-          bGUuCiAgU0hFTkdfVUFSVF9SRUcgKFNIRU5HX1NFX0dFTklfU19DTURfQ1RSTF9SRUcpID0gU0hFTkdfU19HRU5JX0NNRF9BQk9S
-          VDsKICBTaGVuZ0RlYnVnVWFydFBvbGxCaXQgKFNIRU5HX1NFX0dFTklfU19DTURfQ1RSTF9SRUcsIFNIRU5HX1NfR0VOSV9DTURf
-          QUJPUlQsIEZBTFNFKTsKICBTSEVOR19VQVJUX1JFRyAoU0hFTkdfU0VfR0VOSV9TX0lSUV9DTEVBUikgPSBTSEVOR19TX0NNRF9E
-          T05FX0VOIHwgU0hFTkdfU19DTURfQUJPUlRfRU47CiAgU0hFTkdfVUFSVF9SRUcgKFNIRU5HX0dFTklfRk9SQ0VfREVGQVVMVF9S
-          RUcpID0gMHgxVTsKCiAgLy8gOCBkYXRhIGJpdHMsIG5vIHBhcml0eSwgb25lIHN0b3AgYml0LCBpZ25vcmUgQ1RTLgogIFNIRU5H
-          X1VBUlRfUkVHIChTSEVOR19TRV9HRU5JX1RYX1BBQ0tJTkdfQ0ZHMCkgPSBTSEVOR19VQVJUX1BBQ0tJTkdfQ0ZHMDsKICBTSEVO
-          R19VQVJUX1JFRyAoU0hFTkdfU0VfR0VOSV9UWF9QQUNLSU5HX0NGRzEpID0gMFU7CiAgU0hFTkdfVUFSVF9SRUcgKFNIRU5HX1NF
-          X0dFTklfUlhfUEFDS0lOR19DRkcwKSA9IFNIRU5HX1VBUlRfUEFDS0lOR19DRkcwOwogIFNIRU5HX1VBUlRfUkVHIChTSEVOR19T
-          RV9HRU5JX1JYX1BBQ0tJTkdfQ0ZHMSkgPSAwVTsKICBTSEVOR19VQVJUX1JFRyAoU0hFTkdfU0VfVUFSVF9UWF9UUkFOU19DRkcp
-          ID0gU0hFTkdfVUFSVF9DVFNfTUFTSzsKICBTSEVOR19VQVJUX1JFRyAoU0hFTkdfU0VfVUFSVF9UWF9QQVJJVFlfQ0ZHKSA9IDBV
-          OwogIFNIRU5HX1VBUlRfUkVHIChTSEVOR19TRV9VQVJUX1JYX1RSQU5TX0NGRykgPSAwVTsKICBTSEVOR19VQVJUX1JFRyAoU0hF
-          TkdfU0VfVUFSVF9SWF9QQVJJVFlfQ0ZHKSA9IDBVOwogIFNIRU5HX1VBUlRfUkVHIChTSEVOR19TRV9VQVJUX1RYX1dPUkRfTEVO
-          KSA9IDhVOwogIFNIRU5HX1VBUlRfUkVHIChTSEVOR19TRV9VQVJUX1JYX1dPUkRfTEVOKSA9IDhVOwogIFNIRU5HX1VBUlRfUkVH
-          IChTSEVOR19TRV9VQVJUX1RYX1NUT1BfQklUX0xFTikgPSAwVTsKCiAgLy8gVS1Cb290IFNNODU1MCBkZWJ1Zy1VQVJUIHNldHRp
-          bmc6IDE0NzQ1NjAwIC8gKDExNTIwMCAqIDMyKSA9IDQuCiAgVmFsdWUgPSBTSEVOR19TRVJfQ0xLX0VOIHwgKFNIRU5HX1VBUlRf
-          Q0xLX0RJViA8PCA0KTsKICBTSEVOR19VQVJUX1JFRyAoU0hFTkdfR0VOSV9TRVJfTV9DTEtfQ0ZHKSA9IFZhbHVlOwogIFNIRU5H
-          X1VBUlRfUkVHIChTSEVOR19HRU5JX1NFUl9TX0NMS19DRkcpID0gVmFsdWU7CgogIFN0YXR1cyA9IFNIRU5HX1VBUlRfUkVHIChT
-          SEVOR19TRV9HRU5JX1NUQVRVUyk7CiAgaWYgKCgoU3RhdHVzICYgU0hFTkdfTV9HRU5JX0NNRF9BQ1RJVkUpID09IDApICYmCiAg
-          ICAgIChTSEVOR19VQVJUX1JFRyAoU0hFTkdfU0VfR0VOSV9UWF9GSUZPX1NUQVRVUykgPT0gMCkpIHsKICAgIFZhbHVlID0gU0hF
-          TkdfVUFSVF9SRUcgKFNIRU5HX1NFX0dFTklfTV9JUlFfRU4pOwogICAgVmFsdWUgfD0gU0hFTkdfTV9UWF9GSUZPX1dBVEVSTUFS
-          S19FTiB8IFNIRU5HX01fQ01EX0RPTkVfRU47CiAgICBTSEVOR19VQVJUX1JFRyAoU0hFTkdfU0VfR0VOSV9UWF9XQVRFUk1BUktf
-          UkVHKSA9IFNIRU5HX0RFRl9UWF9XTTsKICAgIFNIRU5HX1VBUlRfUkVHIChTSEVOR19TRV9HRU5JX01fSVJRX0VOKSA9IFZhbHVl
-          OwogIH0KfQoKU1RBVElDClZPSUQKU2hlbmdEZWJ1Z1VhcnRXcml0ZSAoCiAgSU4gVUlOVDggICpCdWZmZXIsCiAgSU4gVUlOVE4g
-          IE51bWJlck9mQnl0ZXMKICApCnsKICBpZiAoIW1TaGVuZ0RlYnVnVWFydEluaXRpYWxpemVkKSB7CiAgICBTaGVuZ0RlYnVnVWFy
-          dEluaXQgKCk7CiAgfQoKICBmb3IgKFVJTlROIEluZGV4ID0gMDsgSW5kZXggPCBOdW1iZXJPZkJ5dGVzOyBJbmRleCsrKSB7CiAg
-          ICBTSEVOR19VQVJUX1JFRyAoU0hFTkdfU0VfR0VOSV9UWF9XQVRFUk1BUktfUkVHKSA9IFNIRU5HX0RFRl9UWF9XTTsKICAgIFNI
-          RU5HX1VBUlRfUkVHIChTSEVOR19TRV9VQVJUX1RYX1RSQU5TX0xFTikgPSAxVTsKICAgIFNIRU5HX1VBUlRfUkVHIChTSEVOR19T
-          RV9HRU5JX01fQ01EMCkgPSBTSEVOR19VQVJUX1NUQVJUX1RYOwogICAgU2hlbmdEZWJ1Z1VhcnRQb2xsQml0IChTSEVOR19TRV9H
-          RU5JX01fSVJRX1NUQVRVUywgU0hFTkdfTV9UWF9GSUZPX1dBVEVSTUFSS19FTiwgVFJVRSk7CiAgICBTSEVOR19VQVJUX1JFRyAo
-          U0hFTkdfU0VfR0VOSV9UWF9GSUZPbikgPSBCdWZmZXJbSW5kZXhdOwogICAgU0hFTkdfVUFSVF9SRUcgKFNIRU5HX1NFX0dFTklf
-          TV9JUlFfQ0xFQVIpID0gU0hFTkdfTV9UWF9GSUZPX1dBVEVSTUFSS19FTjsKCiAgICBpZiAoIVNoZW5nRGVidWdVYXJ0UG9sbEJp
-          dCAoU0hFTkdfU0VfR0VOSV9NX0lSUV9TVEFUVVMsIFNIRU5HX01fQ01EX0RPTkVfRU4sIFRSVUUpKSB7CiAgICAgIFNIRU5HX1VB
-          UlRfUkVHIChTSEVOR19TRV9HRU5JX01fQ01EX0NUUkxfUkVHKSA9IFNIRU5HX01fR0VOSV9DTURfQUJPUlQ7CiAgICAgIFNIRU5H
-          X1VBUlRfUkVHIChTSEVOR19TRV9HRU5JX01fSVJRX0NMRUFSKSA9IFNIRU5HX01fQ01EX0RPTkVfRU4gfCBTSEVOR19NX0NNRF9B
-          Qk9SVF9FTjsKICAgIH0gZWxzZSB7CiAgICAgIFNIRU5HX1VBUlRfUkVHIChTSEVOR19TRV9HRU5JX01fSVJRX0NMRUFSKSA9IFNI
-          RU5HX01fQ01EX0RPTkVfRU47CiAgICB9CiAgfQp9CgpGQl9HRU9NRVRSWSAgbUZiR2VvbWV0cnk7CgppbmxpbmUKU1RBVElDClVJ
-          TlQ4KgpEcmF3UGl4ZWwgKAogIElOIFVJTlQ4ICAqUGl4ZWxzLAogIElOIFVJTlQzMiAgUGl4ZWxDb2xvciwKICBJTiBVSU5UMzIg
-          IEZvbnRTY2FsZSkKewogIC8vIFJlcGVhdCBBY3Rpb24KICBmb3IgKFVJTlQ4IGkgPSAwOyBpIDwgRm9udFNjYWxlOyBpKyspIHsK
-          ICAgIC8vIFNhdmUgUGl4ZWwgQ29sb3IKICAgIFVJTlQzMiBDb2xvciA9IFBpeGVsQ29sb3I7CgogICAgLy8gR28gdGhldSBlYWNo
-          IEJ5dGUKICAgIGZvciAoVUlOVDggaiA9IDA7IGogPCBGQl9CUFA7IGorKykgewogICAgICAvLyBVcGRhdGUgUGl4ZWwgQ29sb3IK
-          ICAgICAgKlBpeGVscysrID0gKFVJTlQ4KUNvbG9yOwoKICAgICAgLy8gU2hpZnQgUGl4ZWwgQ29sb3IKICAgICAgQ29sb3IgPj49
-          IDg7CiAgICB9CiAgfQoKICByZXR1cm4gUGl4ZWxzOwp9CgppbmxpbmUKU1RBVElDClVJTlQ4KgpEcmF3Um93ICgKICBJTiBVSU5U
-          OCAgKlBpeGVscywKICBJTiBVSU5UMzIgIFJvd0RhdGEsCiAgSU4gVUlOVDMyICBGb250U2NhbGUsCiAgSU4gVUlOVE4gICBTdHJp
-          ZGUpCnsKICAvLyBSZXBlYXQgQWN0aW9uCiAgZm9yIChVSU5UOCBpID0gMDsgaSA8IEZvbnRTY2FsZTsgaSsrKSB7CiAgICAvLyBT
-          YXZlIFJvdyBEYXRhCiAgICBVSU5UMzIgRGF0YSA9IFJvd0RhdGE7CgogICAgLy8gR28gdGhydSBlYWNoIFBpeGVsCiAgICBmb3Ig
-          KFVJTlQ4IGogPSAwOyBqIDwgRk9OVF9XSURUSDsgaisrKSB7CiAgICAgIC8vIFNldCBQaXhlbCBDb2xvcgogICAgICBVSU5UMzIg
-          UGl4ZWxDb2xvciA9IChEYXRhICYgMSkgPyAweEZGRkZGRkZGIDogMHgwMDAwMDAwMDsKICAgICAgCiAgICAgIC8vIERyYXcgUGl4
-          ZWwgQ29sb3IKICAgICAgUGl4ZWxzID0gRHJhd1BpeGVsIChQaXhlbHMsIFBpeGVsQ29sb3IsIEZvbnRTY2FsZSk7CgogICAgICAv
-          LyBTaGlmdCBSb3cKICAgICAgRGF0YSA+Pj0gMTsKICAgIH0KCiAgICAvLyBBcHBlbmQgU3RyaWRlCiAgICBQaXhlbHMgKz0gU3Ry
-          aWRlOwogIH0KICAKICByZXR1cm4gUGl4ZWxzOwp9CgpWT0lECkRyYXdHbHlwaCAoCiAgSU4gVUlOVDggICpQaXhlbHMsCiAgSU4g
-          VUlOVDY0ICBHbHlwaCwKICBJTiBVSU5UMzIgIEZvbnRTY2FsZSkKewogIC8vIENhbGN1bGF0ZSBTdHJpZGUKICBVSU5UTiBTdHJp
-          ZGUgPSBGQl9QSVRDSCAtIChGT05UX1dJRFRIICogRm9udFNjYWxlKSAqIEZCX0JQUDsKCiAgLy8gU3BsaXQgR2x5cGgKICBVSU5U
-          MzIgVG9wR2x5cGggICAgPSAoVUlOVDMyKShHbHlwaCA+PiAzMik7CiAgVUlOVDMyIEJvdHRvbUdseXBoID0gKFVJTlQzMilHbHlw
-          aDsKCiAgLy8gU2V0IEluaXRhbCBSb3cgRGF0YQogIFVJTlQzMiBSb3dEYXRhID0gVG9wR2x5cGg7CgogIC8vIEdvIHRocnUgZWFj
-          aCBSb3cKICBmb3IgKFVJTlQ4IFJvdyA9IDA7IFJvdyA8IDEyOyBSb3crKykgewogICAgLy8gU3dpdGNoIFJvdyBEYXRhCiAgICBp
-          ZiAoUm93ID09IDYpIHsKICAgICAgUm93RGF0YSA9IEJvdHRvbUdseXBoOwogICAgfQoKICAgIC8vIERyYXcgUm93CiAgICBQaXhl
-          bHMgPSBEcmF3Um93IChQaXhlbHMsIFJvd0RhdGEsIEZvbnRTY2FsZSwgU3RyaWRlKTsKCiAgICAvLyBTaGlmdCB0byBuZXh0IFJv
-          dwogICAgUm93RGF0YSA+Pj0gRk9OVF9XSURUSDsKICB9Cn0KClVJTlQ4CkdldEZvbnRTY2FsZSAoKTsKClZPSUQKQWR2YW5jZU5l
-          d0xpbmUgKAogIElOIEVGSV9QSFlTSUNBTF9BRERSRVNTICAgICAgIEZiQmFzZSwKICBJTiBVSU5UNjQgICAgICAgICAgICAgICAg
-          ICAgICBGYkxlbmd0aCwKICBJTiBFRklfRlJBTUVfQlVGRkVSX1BPU0lUSU9OICpDdXJyZW50UG9zaXRpb24sCiAgSU4gRUZJX0ZS
-          QU1FX0JVRkZFUl9QT1NJVElPTiAgTWF4UG9zaXRpb24pCnsKICAvLyBXYWl0CiAgTWljcm9TZWNvbmREZWxheSAoRkJfREVMQVlf
-          VVMpOwoKICAvLyBVcGRhdGUgUG9zaXRpb24KICBDdXJyZW50UG9zaXRpb24tPlhQb3MgID0gMDsKICBDdXJyZW50UG9zaXRpb24t
-          PllQb3MgKz0gMTsKCiAgLy8gU3RvcCBhdCB0aGUgQm90dG9tIHdoZW4gdGhlIG9sZGVzdCBMaW5lcyBtdXN0IHN0YXkgcmVhZGFi
-          bGUKICBpZiAoQ3VycmVudFBvc2l0aW9uLT5ZUG9zID49IE1heFBvc2l0aW9uLllQb3MgJiYgRkJfRlJFRVpFKSB7CiAgICBDdXJy
-          ZW50UG9zaXRpb24tPllQb3MgPSBGQl9GUk9aRU5fWVBPUzsKICAgIHJldHVybjsKICB9CgogIC8vIFdyYXAgdG8gdGhlIFRvcCwg
-          a2VlcGluZyB0aGUgcHJldmlvdXMgU2NyZWVuIHZpc2libGUKICBpZiAoQ3VycmVudFBvc2l0aW9uLT5ZUG9zID49IE1heFBvc2l0
-          aW9uLllQb3MpIHsKICAgIEN1cnJlbnRQb3NpdGlvbi0+WVBvcyA9IDA7CiAgfQoKICAvLyBDbGVhciB0aGUgTGluZSBhYm91dCB0
-          byBiZSB3cml0dGVuIGFuZCB0aGUgbmV4dCBvbmUsIGEgYmxhbmsgU2VwYXJhdG9yCiAgLy8gYmV0d2VlbiB0aGUgbmV3ZXN0IGFu
-          ZCB0aGUgb2xkZXN0IHZpc2libGUgTGluZXMKICBVSU5UTiAgTGluZUJ5dGVzID0gKFVJTlROKShGT05UX0hFSUdIVCAtIDQpICog
-          R2V0Rm9udFNjYWxlICgpICogRkJfUElUQ0g7CiAgVUlOVDMyIE5leHRZUG9zICA9IChDdXJyZW50UG9zaXRpb24tPllQb3MgKyAx
-          IDwgTWF4UG9zaXRpb24uWVBvcykgPyBDdXJyZW50UG9zaXRpb24tPllQb3MgKyAxIDogMDsKICBaZXJvTWVtICgoVk9JRCAqKSht
-          RmJHZW9tZXRyeS5CYXNlICsgQ3VycmVudFBvc2l0aW9uLT5ZUG9zICogTGluZUJ5dGVzKSwgTGluZUJ5dGVzKTsKICBaZXJvTWVt
-          ICgoVk9JRCAqKShtRmJHZW9tZXRyeS5CYXNlICsgTmV4dFlQb3MgKiBMaW5lQnl0ZXMpLCBMaW5lQnl0ZXMpOwp9CgpVSU5UOApH
-          ZXRGb250U2NhbGUgKCkKewogIC8vIFVzZSB0aGUgUGxhdGZvcm0gU2NhbGUgd2hlbiBzZXQKICBpZiAoRkJfU0NBTEUgIT0gMCkg
-          ewogICAgcmV0dXJuIEZCX1NDQUxFOwogIH0KCiAgLy8gR2V0IFNtYWxsZXIgRGlzcGxheSBEaW1lbnNpb24KICBVSU5UMzIgU2hv
-          cnRlckRpbWVuc2lvbiA9IChGQl9XSURUSCA8IEZCX0hFSUdIVCkgPyBGQl9XSURUSCA6IEZCX0hFSUdIVDsKCiAgLy8gUmV0dXJu
-          IENhbGN1bGF0ZWQgRm9udCBTY2FsZQogIHJldHVybiAoU2hvcnRlckRpbWVuc2lvbiA8IDQyNikgPyAxIDogKFVJTlQ4KShTaG9y
-          dGVyRGltZW5zaW9uIC8gNDI2KTsKfQoKVk9JRApHZXRGYlBvc2l0aW9ucyAoCiAgSU4gIEVGSV9QSFlTSUNBTF9BRERSRVNTICAg
-          ICAgICBGYkJhc2UsCiAgSU4gIFVJTlQ2NCAgICAgICAgICAgICAgICAgICAgICBGYkxlbmd0aCwKICBJTiAgVUlOVDggICAgICAg
-          ICAgICAgICAgICAgICAgIEZvbnRTY2FsZSwKICBPVVQgRUZJX0ZSQU1FX0JVRkZFUl9QT1NJVElPTiAqKkN1cnJlbnRQb3NpdGlv
-          biwKICBPVVQgRUZJX0ZSQU1FX0JVRkZFUl9QT1NJVElPTiAgKk1heFBvc2l0aW9uKQp7CiAgRUZJX0ZSQU1FX0JVRkZFUl9QT1NJ
-          VElPTiBMb2NhbE1heFBvc2l0aW9uOwoKICAvLyBHZXQgQ3VycmVudCBQb3NpdGlvbgogICpDdXJyZW50UG9zaXRpb24gPSAoRUZJ
-          X0ZSQU1FX0JVRkZFUl9QT1NJVElPTiAqKShGYkJhc2UgKyBGYkxlbmd0aCAtIHNpemVvZiAoRUZJX0ZSQU1FX0JVRkZFUl9QT1NJ
-          VElPTikpOwoKICAvLyBDYWxjdWxhdGUgTWF4IFBvc2l0aW9ucwogIExvY2FsTWF4UG9zaXRpb24uWFBvcyA9IEZCX1dJRFRIICAv
-          ICgoRk9OVF9XSURUSCAgKyAxKSAqIEZvbnRTY2FsZSk7CiAgTG9jYWxNYXhQb3NpdGlvbi5ZUG9zID0gRkJfSEVJR0hUIC8gKChG
-          T05UX0hFSUdIVCAtIDQpICogRm9udFNjYWxlKTsKCiAgLy8gUGFzcyBNYXggUG9zaXRpb24KICAqTWF4UG9zaXRpb24gPSBMb2Nh
-          bE1heFBvc2l0aW9uOwp9CgpWT0lECldyaXRlRnJhbWVCdWZmZXIgKAogIElOIEVGSV9QSFlTSUNBTF9BRERSRVNTIEZiQmFzZSwK
-          ICBJTiBVSU5UNjQgICAgICAgICAgICAgICBGYkxlbmd0aCwKICBJTiBVSU5UOCAgICAgICAgICAgICAgICBDaGFyYWN0ZXIpCnsK
-          ICBFRklfRlJBTUVfQlVGRkVSX1BPU0lUSU9OICpDdXJyZW50UG9zaXRpb247CiAgRUZJX0ZSQU1FX0JVRkZFUl9QT1NJVElPTiAg
-          TWF4UG9zaXRpb247CiAgVUlOVDggICAgICAgICAgICAgICAgICAgICAqUGl4ZWxzOwoKICAvLyBTZXQgR2x5cGggRm9udAogIFNU
-          QVRJQyBDT05TVCBVSU5UNjQgR2x5cGhGb250W10gPSBHTFlQSF9GT05UOwoKICAvLyBTZXQgR2x5cGggRm9udCBTY2FsZQogIFVJ
-          TlQ4IEdseXBoRm9udFNjYWxlID0gR2V0Rm9udFNjYWxlICgpOwoKICAvLyBHZXQgRnJhbWUgQnVmZmVyIFBvc2l0aW9ucwogIEdl
-          dEZiUG9zaXRpb25zIChGYkJhc2UsIEZiTGVuZ3RoLCBHbHlwaEZvbnRTY2FsZSwgJkN1cnJlbnRQb3NpdGlvbiwgJk1heFBvc2l0
-          aW9uKTsKCiAgLy8gSWdub3JlIGV2ZXJ5dGhpbmcgYWZ0ZXIgdGhlIExvZyBmcm96ZQogIGlmIChDdXJyZW50UG9zaXRpb24tPllQ
-          b3MgPT0gRkJfRlJPWkVOX1lQT1MpIHsKICAgIHJldHVybjsKICB9CgogIC8vIFNraXAgSW52YWxpZCBBQ1NJSSBDaGFyYWN0ZXJz
-          CiAgaWYgKENoYXJhY3RlciA+PSAxMjcpIHsKICAgIHJldHVybjsKICB9CgogIC8vIEhhbmRsZSBDb250cm9sIENoYXJhY3RlcnMK
-          ICBpZiAoQ2hhcmFjdGVyIDwgMzIpIHsKICAgIGlmIChDaGFyYWN0ZXIgPT0gJ1xmJykgewogICAgICAvLyBGb3JtIGZlZWQ6IGNs
-          ZWFyIHRoZSB3aG9sZSBzY3JlZW4gYW5kIHN0YXJ0IGFnYWluIGF0IHRoZSB0b3AgbGVmdCwgc28gYQogICAgICAvLyBtZXNzYWdl
-          IHRoYXQgbWF0dGVycyAodGhlIGhhbmQtb2ZmIHRvIGEga2VybmVsKSBmaWxscyB0aGUgc2NyZWVuLgogICAgICBaZXJvTWVtICgo
-          Vk9JRCAqKW1GYkdlb21ldHJ5LkJhc2UsIChVSU5UTilGQl9QSVRDSCAqIEZCX0hFSUdIVCk7CiAgICAgIEN1cnJlbnRQb3NpdGlv
-          bi0+WFBvcyA9IDA7CiAgICAgIEN1cnJlbnRQb3NpdGlvbi0+WVBvcyA9IDA7CiAgICB9IGVsc2UgaWYgKENoYXJhY3RlciA9PSAn
-          XG4nKSB7CiAgICAgIEFkdmFuY2VOZXdMaW5lIChGYkJhc2UsIEZiTGVuZ3RoLCBDdXJyZW50UG9zaXRpb24sIE1heFBvc2l0aW9u
-          KTsKICAgIH0gZWxzZSBpZiAoQ2hhcmFjdGVyID09ICdccicpIHsKICAgICAgQ3VycmVudFBvc2l0aW9uLT5YUG9zID0gMDsKICAg
-          IH0KCiAgICByZXR1cm47CiAgfQoKICAvLyBTa2lwIGxlYWRpbmcgU3BhY2VzCiAgaWYgKEN1cnJlbnRQb3NpdGlvbi0+WFBvcyA9
-          PSAwICYmIENoYXJhY3RlciA9PSAnICcpIHsKICAgIHJldHVybjsKICB9CgogIC8vIFRyYW5zbGF0ZSBBQ1NJSSBDaGFyYWN0ZXIK
-          ICBVSU5UNjQgR2x5cGggPSBHbHlwaEZvbnRbQ2hhcmFjdGVyIC0gMzJdOwoKICAvLyBDYWxjdWxhdGUgR2x5cGggRGltZW5zaW9u
-          CiAgVUlOVE4gR2x5cGhXaWR0aCAgPSAoRk9OVF9XSURUSCAgKyAxKSAqIEdseXBoRm9udFNjYWxlOwogIFVJTlROIEdseXBoSGVp
-          Z2h0ID0gKEZPTlRfSEVJR0hUIC0gNCkgKiBHbHlwaEZvbnRTY2FsZTsKCiAgLy8gU2V0IEdseXBoIFBpeGVscwogIFBpeGVscyAg
-          PSAoVk9JRCAqKW1GYkdlb21ldHJ5LkJhc2U7CiAgUGl4ZWxzICs9IChVSU5UTilDdXJyZW50UG9zaXRpb24tPllQb3MgKiBHbHlw
-          aEhlaWdodCAqIEZCX1BJVENIOwogIFBpeGVscyArPSAoVUlOVE4pQ3VycmVudFBvc2l0aW9uLT5YUG9zICogR2x5cGhXaWR0aCAg
-          KiBGQl9CUFA7CgogIC8vIERyYXcgR2x5cGgKICBEcmF3R2x5cGggKFBpeGVscywgR2x5cGgsIEdseXBoRm9udFNjYWxlKTsKCiAg
-          Ly8gSW5jcmVhc2UgWCBQb3NpdGlvbgogIEN1cnJlbnRQb3NpdGlvbi0+WFBvcysrOwoKICAvLyBDaGVjayBNYXggWCBQb3NpdGlv
-          bgogIGlmIChDdXJyZW50UG9zaXRpb24tPlhQb3MgPj0gTWF4UG9zaXRpb24uWFBvcykgewogICAgQWR2YW5jZU5ld0xpbmUgKEZi
-          QmFzZSwgRmJMZW5ndGgsIEN1cnJlbnRQb3NpdGlvbiwgTWF4UG9zaXRpb24pOwogIH0KfQoKRUZJX1NUQVRVUwpHZXRGcmFtZUJ1
-          ZmZlck1lbW9yeSAoCiAgT1VUIEVGSV9QSFlTSUNBTF9BRERSRVNTICpCYXNlLAogIE9VVCBVSU5UNjQgICAgICAgICAgICAgICAq
-          TGVuZ3RoKQp7CiAgRUZJX01FTU9SWV9SRUdJT05fREVTQ1JJUFRPUiBGYlJlZ2lvbjsKCiAgLy8gTG9jYXRlICJEaXNwbGF5IFJl
-          c2VydmVkIiBNZW1vcnkgUmVnaW9uCiAgTG9jYXRlTWVtb3J5UmVnaW9uQnlOYW1lICgiRGlzcGxheSBSZXNlcnZlZCIsICZGYlJl
-          Z2lvbik7CiAgTG9jYXRlTWVtb3J5UmVnaW9uQnlOYW1lICgiRGlzcGxheV9SZXNlcnZlZCIsICZGYlJlZ2lvbik7CiAgaWYgKCFG
-          YlJlZ2lvbi5BZGRyZXNzICYmICFGYlJlZ2lvbi5MZW5ndGgpIHsKICAgIHJldHVybiBFRklfTk9UX0ZPVU5EOwogIH0KCiAgLy8g
-          UGFzcyBGcmFtZSBCdWZmZXIgTWVtb3J5CiAgKkJhc2UgICA9IEZiUmVnaW9uLkFkZHJlc3M7CiAgKkxlbmd0aCA9IEZiUmVnaW9u
-          Lkxlbmd0aDsKCiAgcmV0dXJuIEVGSV9TVUNDRVNTOwp9CgpTVEFUSUMKVk9JRApMb2FkR2VvbWV0cnkgKAogIElOIEVGSV9QSFlT
-          SUNBTF9BRERSRVNTICBGYkJhc2UsCiAgSU4gVUlOVDY0ICAgICAgICAgICAgICAgIEZiTGVuZ3RoKQp7CiAgQ09OU1Qgdm9sYXRp
-          bGUgRkJfSEFORE9GRiAqSGFuZG9mZjsKCiAgLy8gQnVpbGQtdGltZSBEZWZhdWx0CiAgbUZiR2VvbWV0cnkuQmFzZSAgICAgICA9
-          IChVSU5UTilGYkJhc2U7CiAgbUZiR2VvbWV0cnkuV2lkdGggICAgICA9IEZpeGVkUGNkR2V0MzIgKFBjZEZyYW1lQnVmZmVyV2lk
-          dGgpOwogIG1GYkdlb21ldHJ5LkhlaWdodCAgICAgPSBGaXhlZFBjZEdldDMyIChQY2RGcmFtZUJ1ZmZlckhlaWdodCk7CiAgbUZi
-          R2VvbWV0cnkuUGl0Y2hCeXRlcyA9IG1GYkdlb21ldHJ5LldpZHRoICogRkJfQlBQOwoKICAvLyBIYW5kZWQtb2ZmIEdlb21ldHJ5
-          LCB2YWxpZCBvbmx5IG9uY2UgaXRzIE1hZ2ljIGlzIHNldAogIEhhbmRvZmYgPSAoQ09OU1Qgdm9sYXRpbGUgRkJfSEFORE9GRiAq
-          KShVSU5UTikoRmJCYXNlICsgRmJMZW5ndGggLSBGQl9IQU5ET0ZGX09GRlNFVCk7CiAgaWYgKEhhbmRvZmYtPk1hZ2ljID09IEZC
-          X0hBTkRPRkZfTUFHSUMpIHsKICAgIG1GYkdlb21ldHJ5LkJhc2UgICAgICAgPSAoVUlOVE4pSGFuZG9mZi0+QmFzZTsKICAgIG1G
-          Ykdlb21ldHJ5LldpZHRoICAgICAgPSBIYW5kb2ZmLT5XaWR0aDsKICAgIG1GYkdlb21ldHJ5LkhlaWdodCAgICAgPSBIYW5kb2Zm
-          LT5IZWlnaHQ7CiAgICBtRmJHZW9tZXRyeS5QaXRjaEJ5dGVzID0gSGFuZG9mZi0+UGl0Y2hCeXRlczsKICB9Cn0KClVJTlROCkVG
-          SUFQSQpTZXJpYWxQb3J0V3JpdGUgKAogIElOIFVJTlQ4ICpCdWZmZXIsCiAgSU4gVUlOVE4gIE51bWJlck9mQnl0ZXMpCnsKICBF
-          RklfU1RBVFVTICAgICAgICAgICBTdGF0dXM7CgogIC8vIEFsd2F5cyBtaXJyb3IgREVCVUcgb3V0cHV0IHRvIHRoZSBoYXJkd2Fy
-          ZSBkZWJ1ZyBVQVJUIGJlZm9yZSB0cnlpbmcgdGhlCiAgLy8gZnJhbWVidWZmZXIgcGF0aCAod2hpY2ggcmV0dXJucyBlYXJseSBp
-          ZiBEaXNwbGF5IFJlc2VydmVkIGlzIHVuYXZhaWxhYmxlKS4KICBTaGVuZ0RlYnVnVWFydFdyaXRlIChCdWZmZXIsIE51bWJlck9m
-          Qnl0ZXMpOwogIEVGSV9QSFlTSUNBTF9BRERSRVNTIEZiQmFzZTsKICBVSU5UNjQgICAgICAgICAgICAgICBGYkxlbmd0aDsKCiAg
-          Ly8gR2V0IEZyYW1lIEJ1ZmZlciBNZW1vcnkKICBTdGF0dXMgPSBHZXRGcmFtZUJ1ZmZlck1lbW9yeSAoJkZiQmFzZSwgJkZiTGVu
-          Z3RoKTsKICBpZiAoRUZJX0VSUk9SIChTdGF0dXMpKSB7CiAgICByZXR1cm4gMDsKICB9CgogIC8vIFVzZSB0aGUgR2VvbWV0cnkg
-          b2YgdGhlIEZyYW1lIEJ1ZmZlciB0aGF0IGlzIHJlYWxseSBzY2FubmVkIG91dAogIExvYWRHZW9tZXRyeSAoRmJCYXNlLCBGYkxl
-          bmd0aCk7CgogIC8vIEdldCBJbnRlcnJ1cHRzIFN0YXRlCiAgQk9PTEVBTiBJbnRlcnJ1cHRTdGF0ZSA9IEFybUdldEludGVycnVw
-          dFN0YXRlICgpOwoKICAvLyBEaXNhYmxlIEludGVycnVwdHMKICBpZiAoSW50ZXJydXB0U3RhdGUpIHsKICAgIEFybURpc2FibGVJ
-          bnRlcnJ1cHRzICgpOwogIH0KCiAgLy8gV3JpdGUgRGVidWcgTWVzc2FnZSB0byBGcmFtZSBCdWZmZXIKICBmb3IgKFVJTlROIGkg
-          PSAwOyBpIDwgTnVtYmVyT2ZCeXRlczsgaSsrKSB7CiAgICBXcml0ZUZyYW1lQnVmZmVyIChGYkJhc2UsIEZiTGVuZ3RoLCAqQnVm
-          ZmVyKyspOwogIH0KCiAgLy8gRW5hYmxlIEludGVycnVwdHMKICBpZiAoSW50ZXJydXB0U3RhdGUpIHsKICAgIEFybUVuYWJsZUlu
-          dGVycnVwdHMgKCk7CiAgfQoKICAvLyBGbHVzaCBGcmFtZSBCdWZmZXIKICBXcml0ZUJhY2tJbnZhbGlkYXRlRGF0YUNhY2hlUmFu
-          Z2UgKChWT0lEICopbUZiR2VvbWV0cnkuQmFzZSwgKFVJTlROKUZCX1BJVENIICogRkJfSEVJR0hUKTsKCiAgcmV0dXJuIE51bWJl
-          ck9mQnl0ZXM7Cn0KClVJTlROCkVGSUFQSQpTZXJpYWxQb3J0UmVhZCAoCiAgT1VUIFVJTlQ4ICpCdWZmZXIsCiAgSU4gIFVJTlRO
-          ICBOdW1iZXJPZkJ5dGVzKQp7CiAgcmV0dXJuIDA7Cn0KCkJPT0xFQU4KRUZJQVBJClNlcmlhbFBvcnRQb2xsICgpCnsKICByZXR1
-          cm4gRkFMU0U7Cn0KCkVGSV9TVEFUVVMKRUZJQVBJClNlcmlhbFBvcnRTZXRDb250cm9sIChJTiBVSU5UMzIgQ29udHJvbCkKewog
-          IHJldHVybiBFRklfVU5TVVBQT1JURUQ7Cn0KCkVGSV9TVEFUVVMKRUZJQVBJClNlcmlhbFBvcnRHZXRDb250cm9sIChPVVQgVUlO
-          VDMyICpDb250cm9sKQp7CiAgcmV0dXJuIEVGSV9VTlNVUFBPUlRFRDsKfQoKRUZJX1NUQVRVUwpFRklBUEkKU2VyaWFsUG9ydFNl
-          dEF0dHJpYnV0ZXMgKAogIElOIE9VVCBVSU5UNjQgICAgICAgICAgICAgKkJhdWRSYXRlLAogIElOIE9VVCBVSU5UMzIgICAgICAg
-          ICAgICAgKlJlY2VpdmVGaWZvRGVwdGgsCiAgSU4gT1VUIFVJTlQzMiAgICAgICAgICAgICAqVGltZW91dCwKICBJTiBPVVQgRUZJ
-          X1BBUklUWV9UWVBFICAgICpQYXJpdHksCiAgSU4gT1VUIFVJTlQ4ICAgICAgICAgICAgICAqRGF0YUJpdHMsCiAgSU4gT1VUIEVG
-          SV9TVE9QX0JJVFNfVFlQRSAqU3RvcEJpdHMpCnsKICByZXR1cm4gRUZJX1VOU1VQUE9SVEVEOwp9CgpFRklfU1RBVFVTCkVGSUFQ
-          SQpTZXJpYWxQb3J0SW5pdGlhbGl6ZSAoKQp7CiAgU2hlbmdEZWJ1Z1VhcnRJbml0ICgpOwogIHJldHVybiBFRklfU1VDQ0VTUzsK
-          fQo=
-          """
-          p = Path('uefi-sheng/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c')
-          data = base64.b64decode(''.join(payload.split()))
-          assert b'ShengDebugUartWrite (Buffer, NumberOfBytes);' in data
-          assert b'ShengDebugUartInit ();' in data
-          p.write_bytes(data)
-          print('Installed sheng debug UART logging; bytes', len(data))
-          PY
       - name: Instrument DarwinBoot post-EBS diagnostic markers
         run: |
           python3 - <<'PY'
           import base64
           exec(base64.b64decode("ZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCmltcG9ydCBzeXMKCnAgPSBQYXRoKHN5cy5hcmd2WzFdKSBpZiBsZW4oc3lzLmFyZ3YpID4gMSBlbHNlIFBhdGgoJ2RldmljZS9kcml2ZXJzL0RhcndpbkJvb3QvRGFyd2luQm9vdFBrZy9Ecml2ZXIvRGFyd2luQm9vdC5jJykKcyA9IHAucmVhZF90ZXh0KCkKCmhlbHBlciA9IHInJycKLy8gQkVHSU4gdGVtcG9yYXJ5IHBvc3QtRUJTIGRpYWdub3N0aWMgbWFya2VycyAoMjAyNi0xMi0xOSkKLy8gUmVkOiBFeGl0Qm9vdFNlcnZpY2VzIGhhcyByZXR1cm5lZCBzdWNjZXNzLiAgQmx1ZTogYWxsIGNhY2hlIGZsdXNoZXMgYmVmb3JlCi8vIERhcndpbkVudGVyIGhhdmUgY29tcGxldGVkLiAgR3JlZW4gaXMgdGhlIGV4aXN0aW5nIEVudHJ5LlMgaGFuZG9mZiBzcXVhcmUuClNUQVRJQwpWT0lECkRhcndpbkRlYnVnQmxvY2sgKAogIElOIENPTlNUIFVJTlQ2NCAgKlZpZGVvLAogIElOIFVJTlROICAgICAgICAgIFgsCiAgSU4gVUlOVE4gICAgICAgICAgWSwKICBJTiBVSU5UTiAgICAgICAgICBXaWR0aCwKICBJTiBVSU5UTiAgICAgICAgICBIZWlnaHQsCiAgSU4gVUlOVDMyICAgICAgICAgQ29sb3IKICApCnsKICB2b2xhdGlsZSBVSU5UMzIgICpGYjsKICBVSU5UNjQgICAgICAgICAgICBTdHJpZGU7CgogIGlmICgoVmlkZW9bMF0gPT0gMCkgfHwgKFZpZGVvWzJdIDwgNCkgfHwgKFZpZGVvWzNdIDwgV2lkdGgpIHx8IChWaWRlb1s0XSA8IEhlaWdodCkpIHsKICAgIHJldHVybjsKICB9CiAgaWYgKChYID4gVmlkZW9bM10gLSBXaWR0aCkgfHwgKFkgPiBWaWRlb1s0XSAtIEhlaWdodCkpIHsKICAgIHJldHVybjsKICB9CiAgRmIgPSAodm9sYXRpbGUgVUlOVDMyICopKFVJTlROKVZpZGVvWzBdOwogIFN0cmlkZSA9IFZpZGVvWzJdIC8gNDsKICBmb3IgKFVJTlROIFJvdyA9IDA7IFJvdyA8IEhlaWdodDsgUm93KyspIHsKICAgIGZvciAoVUlOVE4gQ29sID0gMDsgQ29sIDwgV2lkdGg7IENvbCsrKSB7CiAgICAgIEZiWyhZICsgUm93KSAqIFN0cmlkZSArIFggKyBDb2xdID0gQ29sb3I7CiAgICB9CiAgICBEYXJ3aW5GbHVzaCAoKFVJTlQ2NCkoVUlOVE4pJkZiWyhZICsgUm93KSAqIFN0cmlkZSArIFhdLCAoVUlOVDY0KVdpZHRoICogNCk7CiAgfQp9Ci8vIEVORCB0ZW1wb3JhcnkgcG9zdC1FQlMgZGlhZ25vc3RpYyBtYXJrZXJzCicnJwoKYW5jaG9yID0gJ1NUQVRJQyBVTklYTlVfTE9BREVSX1BST1RPQ09MIG1Mb2FkZXIgPSB7IFVOSVhOVV9MT0FERVJfUkVWSVNJT04sIEJvb3QgfTsnCmFzc2VydCBzLmNvdW50KGFuY2hvcikgPT0gMSwgKCdhbmNob3IxJywgcy5jb3VudChhbmNob3IpKQppZiAnQkVHSU4gdGVtcG9yYXJ5IHBvc3QtRUJTIGRpYWdub3N0aWMgbWFya2Vycycgbm90IGluIHM6CiAgICBzID0gcy5yZXBsYWNlKGFuY2hvciwgaGVscGVyICsgJ1xuJyArIGFuY2hvciwgMSkKCm9sZF9tZW0gPSAnJycgIGlmIChFeGNsdWRlZCAhPSBOVUxMKSB7CiAgICBERUJVRyAoKERFQlVHX0VSUk9SLCAibWVtb3J5ICAgdXNhYmxlIDB4JWx4ICBleGNsdWRlZCByYW5nZXMgJWx1XFxuIiwgQXJncy0+TWVtb3J5U2l6ZUFjdHVhbCwgKFVJTlQ2NClFeGNsdWRlZENvdW50KSk7CiAgfQonJycKbmV3X21lbSA9ICcnJyAgaWYgKEV4Y2x1ZGVkICE9IE5VTEwpIHsKICAgIERFQlVHICgoREVCVUdfRVJST1IsICJtZW1vcnkgICB1c2FibGUgMHglbHggIGV4Y2x1ZGVkIHJhbmdlcyAlbHVcXG4iLCBBcmdzLT5NZW1vcnlTaXplQWN0dWFsLCAoVUlOVDY0KUV4Y2x1ZGVkQ291bnQpKTsKICAgIGZvciAoSW5kZXggPSAwOyBJbmRleCA8IEV4Y2x1ZGVkQ291bnQ7IEluZGV4KyspIHsKICAgICAgREVCVUcgKChERUJVR19FUlJPUiwgImV4Y2x1ZGUgICVsdTogMHglbHggKyAweCVseFxcbiIsIChVSU5UNjQpSW5kZXgsCiAgICAgICAgICAgICAgRGFyd2luUmFuZ2VCYXNlIChFeGNsdWRlZCwgSW5kZXgpLCBEYXJ3aW5SYW5nZVNpemUgKEV4Y2x1ZGVkLCBJbmRleCkpKTsKICAgIH0KICB9CicnJwphc3NlcnQgcy5jb3VudChvbGRfbWVtKSA9PSAxLCAoJ2FuY2hvcjInLCBzLmNvdW50KG9sZF9tZW0pKQpzID0gcy5yZXBsYWNlKG9sZF9tZW0sIG5ld19tZW0sIDEpCgpvbGRfZWJzID0gJycnICAgIGlmICghRUZJX0VSUk9SIChTdGF0dXMpKSB7CiAgICAgIGlmIChFeGNsdWRlZCA9PSBOVUxMKSB7CiAgICAgICAgRGFyd2luRW50ZXIgKEFyZ3NBZGRyZXNzLCBBZGRyZXNzICsgS2VybmVsLkVudHJ5IC0gS2VybmVsLkJhc2UsIEFkZHJlc3MsIFdpbmRvd1NpemUsIFZpZGVvWzBdLCBWaWRlb1syXSAqIFZpZGVvWzRdKTsKJycnCm5ld19lYnMgPSAnJycgICAgaWYgKCFFRklfRVJST1IgKFN0YXR1cykpIHsKICAgICAgLy8gUkVEOiBFeGl0Qm9vdFNlcnZpY2VzIHJldHVybmVkIHN1Y2Nlc3MuCiAgICAgIERhcndpbkRlYnVnQmxvY2sgKFZpZGVvLCA4LCA4LCA5NiwgMjQsIDB4RkZGRjAwMDApOwogICAgICBpZiAoRXhjbHVkZWQgPT0gTlVMTCkgewogICAgICAgIERhcndpbkVudGVyIChBcmdzQWRkcmVzcywgQWRkcmVzcyArIEtlcm5lbC5FbnRyeSAtIEtlcm5lbC5CYXNlLCBBZGRyZXNzLCBXaW5kb3dTaXplLCBWaWRlb1swXSwgVmlkZW9bMl0gKiBWaWRlb1s0XSk7CicnJwphc3NlcnQgcy5jb3VudChvbGRfZWJzKSA9PSAxLCAoJ2FuY2hvcjMnLCBzLmNvdW50KG9sZF9lYnMpKQpzID0gcy5yZXBsYWNlKG9sZF9lYnMsIG5ld19lYnMsIDEpCgpvbGRfZW50ZXIgPSAnJycgICAgICBpZiAoQWRkcmVzcyArIFdpbmRvd1NpemUgPiBDdXJzb3IpIHsgRGFyd2luRmx1c2ggKEN1cnNvciwgQWRkcmVzcyArIFdpbmRvd1NpemUgLSBDdXJzb3IpOyB9CiAgICAgIERhcndpbkVudGVyIChBcmdzQWRkcmVzcywgQWRkcmVzcyArIEtlcm5lbC5FbnRyeSAtIEtlcm5lbC5CYXNlLCBBZGRyZXNzLCBIZWFkU2l6ZSwgVmlkZW9bMF0sIFZpZGVvWzJdICogVmlkZW9bNF0pOwonJycKbmV3X2VudGVyID0gJycnICAgICAgaWYgKEFkZHJlc3MgKyBXaW5kb3dTaXplID4gQ3Vyc29yKSB7IERhcndpbkZsdXNoIChDdXJzb3IsIEFkZHJlc3MgKyBXaW5kb3dTaXplIC0gQ3Vyc29yKTsgfQogICAgICAvLyBCTFVFOiBhbGwgZXhjbHVkZWQtcmFuZ2UgZmx1c2hlcyBjb21wbGV0ZWQ7IERhcndpbkVudGVyIGlzIG5leHQuCiAgICAgIERhcndpbkRlYnVnQmxvY2sgKFZpZGVvLCAxMjAsIDgsIDk2LCAyNCwgMHhGRjAwMDBGRik7CiAgICAgIERhcndpbkVudGVyIChBcmdzQWRkcmVzcywgQWRkcmVzcyArIEtlcm5lbC5FbnRyeSAtIEtlcm5lbC5CYXNlLCBBZGRyZXNzLCBIZWFkU2l6ZSwgVmlkZW9bMF0sIFZpZGVvWzJdICogVmlkZW9bNF0pOwonJycKYXNzZXJ0IHMuY291bnQob2xkX2VudGVyKSA9PSAxLCAoJ2FuY2hvcjQnLCBzLmNvdW50KG9sZF9lbnRlcikpCnMgPSBzLnJlcGxhY2Uob2xkX2VudGVyLCBuZXdfZW50ZXIsIDEpCgpwLndyaXRlX3RleHQocykKcHJpbnQoJ3BhdGNoZWQnLCBwLCBsZW4ocyksICdoZWxwZXInLCBzLmNvdW50KCdCRUdJTiB0ZW1wb3JhcnkgcG9zdC1FQlMgZGlhZ25vc3RpYyBtYXJrZXJzJyksCiAgICAgICdyZWQnLCBzLmNvdW50KCdEYXJ3aW5EZWJ1Z0Jsb2NrIChWaWRlbywgOCwgOCwgOTYsIDI0LCAweEZGRkYwMDAwKTsnKSwKICAgICAgJ2JsdWUnLCBzLmNvdW50KCdEYXJ3aW5EZWJ1Z0Jsb2NrIChWaWRlbywgMTIwLCA4LCA5NiwgMjQsIDB4RkYwMDAwRkYpOycpLAogICAgICAnZXhjbHVkZWRfbG9vcCcsIHMuY291bnQoJ2V4Y2x1ZGUgICVsdTogMHglbHggKyAweCVseCcpKQo=").decode())
           PY
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-
-      - name: Select Xcode
+      - name: Install firmware build prerequisites
         run: |
-          XCODE_DEV=""
-          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
-            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
-          else
-            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
-              XCODE_DEV="$LATEST_26/Contents/Developer"
-            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
-              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
-            fi
-          fi
-          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
-          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
-          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
-
-      - name: Restore build inputs
-        id: build-cache
-        uses: actions/cache/restore@v4
-        with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
-          path: |
-            UniXNU/out/feeds
-            NativeMetal/target
-            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            device/drivers/Ath12kWifi/deps
-            device/.cache/firmware
-
-      - name: Install build tools
-        run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
-          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
-          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
-          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-
-          RUST_CHANNEL="stable"
-          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
-            PARSED=$(python3 - <<'PY'
-          import tomllib
-          from pathlib import Path
-          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
-          print(tc.get('channel', 'stable'))
-          PY
-            )
-            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
-          fi
-          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
-          rustup default "$RUST_CHANNEL"
-
-      - name: Identify kernel SDK cache
-        id: kernel-sdk
-        env:
-          PAGE_SIZE: ${{ inputs.page_size }}
-        run: |
-          python3 - <<'PYTHON'
-          import hashlib, os, subprocess
-          from pathlib import Path
-          version = (
-              subprocess.check_output(['xcodebuild', '-version'])
-              + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
-              + os.environ['PAGE_SIZE'].encode()
-          )
-          key = f"sheng-macos27-kernel-v2-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
-          with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
-              output.write('key=' + key + '\n')
-          PYTHON
-
-      - name: Restore kernel compile records
-        id: kernel-cache
-        uses: actions/cache/restore@v4
-        with:
-          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
-          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
-            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
-            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
-            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
-
-      - name: Pre-fetch the pinned FreeBSD source
-        run: |
-          mkdir -p device/drivers/Ath12kWifi/deps
-          rm -rf device/drivers/Ath12kWifi/deps/freebsd
-          git clone --depth 1 --branch releng/15.1 --filter=blob:none --sparse https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
-          git -C device/drivers/Ath12kWifi/deps/freebsd fetch --depth 1 origin 95719d8a895bf8170851e9844d9b4092b1d2b6fe
-          git -C device/drivers/Ath12kWifi/deps/freebsd checkout --detach 95719d8a895bf8170851e9844d9b4092b1d2b6fe
-          test "$(git -C device/drivers/Ath12kWifi/deps/freebsd rev-parse HEAD)" = 95719d8a895bf8170851e9844d9b4092b1d2b6fe
-      - name: Prepare installation
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm nasm uuid-dev gcc-aarch64-linux-gnu python3 python3-pip build-essential gettext
+          python3 -m pip install --break-system-packages -r uefi-sheng/pip-requirements.txt
+      - name: Build sheng UEFI diagnostic firmware
         working-directory: UniXNU
         env:
-          DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
-          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
-          ./unixnu fetch --os macos-27
-          if [ '${{ inputs.root_storage }}' = true ]; then
-            python3 ../device/scripts/prepare-macos-install.py
-          else
-            python3 ../device/scripts/prepare-macos-install.py --reuse-policies
-          fi
-
-      - name: Build images
-        id: build-images
-        working-directory: device
-        run: |
-          scripts/package.sh \
-            --os macos-27 \
-            --page-size "${{ inputs.page_size }}" \
-            --ram "${{ inputs.ram }}" \
-            --gpu-backend native \
-            --unixnu ../UniXNU \
-            --uefi ../uefi-sheng
-
-      - name: Build root storage
-        if: inputs.root_storage
-        working-directory: UniXNU
-        run: |
-          python3 - <<'PY'
-          import subprocess, sys
-          sys.path.insert(0, 'scripts')
-          from unixnu.cli import parser
-          from unixnu.config import Context
-          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
-          objects = []
-          for window in ctx.board['userdata']['windows']:
-              name = window['name']
-              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
-          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
-          PY
-
-      - name: Stage device artifacts
-        env:
-          BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
-        run: |
-          mkdir -p artifacts
-          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
-          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
-          if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
-            cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
-            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
-          fi
-
-      - uses: actions/upload-artifact@v4
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu build firmware --uefi ../uefi-sheng --skip-preflight --target DEBUG -j 4
+      - name: Upload firmware and logs
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
-          path: artifacts/
-          compression-level: 0
-          retention-days: 1
-
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: build-logs-${{ inputs.page_size }}
+          name: sheng-marker-firmware
           path: |
-            UniXNU/out/sheng/*/*/logs/*.log
-            UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
-            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
-            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
-          retention-days: 1
-
-      - name: Save build inputs
-        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          path: |
-            UniXNU/out/feeds
-            NativeMetal/target
-            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            device/drivers/Ath12kWifi/deps
-            device/.cache/firmware
-
-      - name: Save kernel compile records
-        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
-            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
-            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
-            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
+            uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+            UniXNU/out/**/logs/*.log
+          if-no-files-found: warn
+          retention-days: 3
